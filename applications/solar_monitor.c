@@ -498,6 +498,21 @@ static void relay_update(float pv_vin, float batv)
     relay_write(PIN_RELAY_K4, RT_TRUE);
 }
 
+/* ---- G474 serial command helpers ---- */
+static rt_err_t g474_send_cmd(const char *cmd)
+{
+    if (g_monitor.g474_uart == RT_NULL)
+    {
+        return -RT_ENOSYS;
+    }
+    return rt_device_write(g_monitor.g474_uart, 0, cmd, rt_strlen(cmd));
+}
+
+void g474_trigger_iv_scan(void)
+{
+    g474_send_cmd("Z,9,4,2,1,T\r\n");
+}
+
 static float estimate_soc_from_voltage(float batv)
 {
     static const float voltage_table[] =
@@ -1795,6 +1810,56 @@ rt_err_t solar_monitor_parse_g474_frame(const char *frame)
     return RT_EOK;
 }
 
+/* ---- parse I-V curve frame from G474 ----
+   Format: ASTART,v1,i1,v2,i2,...,vn,in,OVER */
+static void solar_monitor_parse_iv_frame(const char *frame)
+{
+    const char *p;
+    rt_size_t count;
+
+    /* skip "ASTART," header */
+    p = frame + 7;
+    count = 0;
+
+    rt_mutex_take(g_monitor.data_lock, RT_WAITING_FOREVER);
+
+    while (*p != '\0')
+    {
+        const char *comma;
+        float vin, iin;
+
+        comma = strchr(p, ',');
+        if (comma == RT_NULL)
+        {
+            break;
+        }
+        vin = strtof(p, RT_NULL);
+        p = comma + 1;
+
+        comma = strchr(p, ',');
+        if (comma == RT_NULL)
+        {
+            break;
+        }
+        iin = strtof(p, RT_NULL);
+        p = comma + 1;
+
+        /* stop at OVER marker */
+        if (rt_strncmp(p, "OVER", 4) == 0)
+        {
+            break;
+        }
+
+        count++;
+    }
+
+    rt_mutex_release(g_monitor.data_lock);
+
+    (void)vin;
+    (void)iin;
+    (void)count;
+}
+
 static void sensor_thread_entry(void *parameter)
 {
     float soc_est = 50.0f;
@@ -2112,7 +2177,15 @@ static void g474_thread_entry(void *parameter)
                 if (used > 0)
                 {
                     frame[used] = '\0';
-                    solar_monitor_parse_g474_frame(frame);
+                    /* route by frame header */
+                    if (rt_strncmp(frame, "S,", 2) == 0)
+                    {
+                        solar_monitor_parse_g474_frame(frame);
+                    }
+                    else if (rt_strncmp(frame, "ASTART", 6) == 0)
+                    {
+                        solar_monitor_parse_iv_frame(frame);
+                    }
                     used = 0;
                 }
                 continue;

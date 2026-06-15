@@ -32,6 +32,7 @@ void solar_monitor_set_power_data(float vin,
                                   float iout,
                                   float temp);
 rt_err_t solar_monitor_parse_g474_frame(const char *frame);
+void g474_trigger_iv_scan(void);
 
 #ifdef __cplusplus
 }
