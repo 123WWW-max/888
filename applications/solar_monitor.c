@@ -82,7 +82,7 @@
 #define BAT_SUPPLY_ENABLE          1
 #define FORCE_ALL_SUPPLY_OFF       0
 #define WIFI_THREAD_STACK_SIZE     2048
-#define G474_THREAD_STACK_SIZE     2048
+#define G474_THREAD_STACK_SIZE     3072
 #define SENSOR_THREAD_STACK_SIZE   2048
 #define OLED_THREAD_STACK_SIZE     4096
 
@@ -95,6 +95,9 @@
 #define OLED_UPDATE_MS             1000
 #define TCP_UPLOAD_MS              5000
 #define SENSOR_INIT_RETRY_MS       1000
+
+/* I-V scan interval: 30s for debug, 300s (5min) for normal */
+#define IV_SCAN_INTERVAL_MS         300000
 
 #define PIN_DCDC_CTRL              GET_PIN(C, 3)
 #define PIN_BAT_CTRL               GET_PIN(C, 2)
@@ -148,6 +151,8 @@ static power_path_t g_power_path = POWER_PATH_UNKNOWN;
 static rt_bool_t g_power_ctrl_ready = RT_FALSE;
 static rt_bool_t g_relay_ctrl_ready = RT_FALSE;
 static rt_bool_t g_relay_k2_on = RT_FALSE;
+static volatile rt_uint32_t g_iv_recv_points = 0;
+static volatile rt_uint32_t g_iv_send_count = 0;
 
 static void relay_write(rt_base_t pin, rt_bool_t on)
 {
@@ -510,7 +515,23 @@ static rt_err_t g474_send_cmd(const char *cmd)
 
 void g474_trigger_iv_scan(void)
 {
-    g474_send_cmd("Z,9,4,2,1,T\r\n");
+    if (g_monitor.g474_uart == RT_NULL)
+    {
+        rt_kprintf("[IV] g474 uart not ready, skip\n");
+        return;
+    }
+    {
+        rt_err_t ret = g474_send_cmd("Z,9,4,2,1,T\r\n");
+        if (ret > 0)
+        {
+            g_iv_send_count++;
+            rt_kprintf("[IV] scan cmd sent (%d bytes)\n", (int)ret);
+        }
+        else
+        {
+            rt_kprintf("[IV] send failed\n");
+        }
+    }
 }
 
 static float estimate_soc_from_voltage(float batv)
@@ -1226,7 +1247,7 @@ static void oled_render_static_layout(void)
     oled_show_string(0, 1, "SOC :");
     oled_show_string(72, 1, "SRC:   ");
     oled_show_string(72, 2, "M :   ");
-    oled_show_string(0, 3, "SH  :");
+    oled_show_string(0, 3, "IV:");
     oled_show_string(0, 4, "VB  :      WiFi:   ");
     oled_show_string(0, 5, "IB  :      TCP :   ");
     oled_show_string(0, 6, "VC  :   TMP:");
@@ -1850,13 +1871,14 @@ static void solar_monitor_parse_iv_frame(const char *frame)
             break;
         }
 
+        (void)vin;
+        (void)iin;
         count++;
+        g_iv_recv_points++;
     }
 
     rt_mutex_release(g_monitor.data_lock);
 
-    (void)vin;
-    (void)iin;
     (void)count;
 }
 
@@ -2154,7 +2176,7 @@ static void sensor_thread_entry(void *parameter)
 
 static void g474_thread_entry(void *parameter)
 {
-    char frame[128];
+    char frame[2048];
     rt_size_t used = 0;
 
     RT_UNUSED(parameter);
@@ -2166,11 +2188,21 @@ static void g474_thread_entry(void *parameter)
 
     rt_memset(frame, 0, sizeof(frame));
 
-    while (1)
     {
-        char ch;
+        rt_tick_t iv_next_tick = rt_tick_get() + rt_tick_from_millisecond(IV_SCAN_INTERVAL_MS);
 
-        if (rt_device_read(g_monitor.g474_uart, 0, &ch, 1) == 1)
+        while (1)
+        {
+            char ch;
+
+            /* periodic I-V scan trigger */
+            if (rt_tick_get() >= iv_next_tick)
+            {
+                iv_next_tick = rt_tick_get() + rt_tick_from_millisecond(IV_SCAN_INTERVAL_MS);
+                g474_trigger_iv_scan();
+            }
+
+            if (rt_device_read(g_monitor.g474_uart, 0, &ch, 1) == 1)
         {
             if ((ch == '\r') || (ch == '\n'))
             {
@@ -2204,6 +2236,7 @@ static void g474_thread_entry(void *parameter)
         {
             rt_thread_mdelay(10);
         }
+    }
     }
 }
 
@@ -2284,7 +2317,16 @@ void solar_monitor_oled_update_once(void)
         oled_write_field(36, 1, 5, fields[0]);
         oled_write_field(96, 1, 3, src_text);
         oled_write_field(90, 2, 3, max_text);
-        oled_write_field(36, 3, 7, fields[9]);
+        {
+            char iv_text[4];
+            if (g_iv_recv_points > 0)
+                rt_snprintf(iv_text, sizeof(iv_text), "OK");
+            else if (g_iv_send_count > 0)
+                rt_snprintf(iv_text, sizeof(iv_text), "S%lu", (unsigned long)(g_iv_send_count % 10));
+            else
+                rt_snprintf(iv_text, sizeof(iv_text), "--");
+            oled_write_field(90, 3, 3, iv_text);
+        }
         oled_write_field(36, 4, 7, fields[2]);
         oled_write_field(90, 4, 3, link_state[0] ? "ON" : "OFF");
         oled_write_field(36, 5, 7, fields[3]);
@@ -2298,7 +2340,16 @@ void solar_monitor_oled_update_once(void)
         oled_write_field(36, 1, 5, fields[0]);
         oled_write_field(96, 1, 3, src_text);
         oled_write_field(90, 2, 3, max_text);
-        oled_write_field(36, 3, 7, fields[9]);
+        {
+            char iv_text[4];
+            if (g_iv_recv_points > 0)
+                rt_snprintf(iv_text, sizeof(iv_text), "OK");
+            else if (g_iv_send_count > 0)
+                rt_snprintf(iv_text, sizeof(iv_text), "S%lu", (unsigned long)(g_iv_send_count % 10));
+            else
+                rt_snprintf(iv_text, sizeof(iv_text), "--");
+            oled_write_field(90, 3, 3, iv_text);
+        }
         oled_write_field(36, 4, 7, fields[2]);
         oled_write_field(90, 4, 3, link_state[0] ? "ON" : "OFF");
         oled_write_field(36, 5, 7, fields[3]);
