@@ -1,0 +1,12 @@
+from building import *
+
+cwd = GetCurrentDir()
+
+src = [
+    'main.c',
+    'solar_monitor.c',
+]
+
+group = DefineGroup('Applications', src, depend=['RT_USING_DEVICE', 'RT_USING_PIN'], CPPPATH=[cwd])
+
+Return('group')
